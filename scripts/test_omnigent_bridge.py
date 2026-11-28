@@ -1,4 +1,7 @@
 import importlib.util
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -108,6 +111,43 @@ class ParseTests(unittest.TestCase):
         self.assertEqual([seq.next(), seq.next(), seq.next()], [5000, 5001, 5002])
 
 
+class SpaceTests(unittest.TestCase):
+    def test_project_name_wins_over_workspace(self):
+        label = bridge.target_space(session(workspace="/x/repo"), {"p1": "Alpha"}, "omnigent",
+                                    lambda p: self.fail("workspace consulted"))
+        self.assertEqual(label, "Alpha")
+
+    def test_workspace_folder_without_or_with_unknown_project(self):
+        for project_id in (None, "unknown"):
+            label = bridge.target_space(session(project_id=project_id, workspace="/x/repo"),
+                                        {"p1": "Alpha"}, "omnigent", lambda p: os.path.basename(p))
+            self.assertEqual(label, "repo")
+
+    def test_default_when_no_workspace(self):
+        s = session(project_id=None)
+        self.assertEqual(bridge.target_space(s, {}, "omnigent"), "omnigent")
+        self.assertEqual(bridge.target_space({**s, "workspace": ""}, {}, "omnigent"), "omnigent")
+
+    def test_workspace_space_plain_missing_and_linked_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            plain = os.path.join(tmp, "plain")
+            os.mkdir(plain)
+            self.assertEqual(bridge.workspace_space(plain + "/"), "plain")
+            self.assertEqual(bridge.workspace_space(os.path.join(tmp, "gone")), "gone")
+            repo, linked = os.path.join(tmp, "mainrepo"), os.path.join(tmp, "feature-wt")
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+            for args in (["init", "-q", repo],
+                         ["-C", repo, "commit", "-q", "--allow-empty", "-m", "x"],
+                         ["-C", repo, "worktree", "add", "-q", linked]):
+                subprocess.run(["git", *args], check=True, env=env, capture_output=True)
+            os.mkdir(os.path.join(repo, "sub"))
+            self.assertEqual(bridge.workspace_space(repo), "mainrepo")
+            self.assertEqual(bridge.workspace_space(os.path.join(repo, "sub")), "mainrepo")
+            self.assertEqual(bridge.workspace_space(linked), "mainrepo")
+
+
 class TickBase(unittest.TestCase):
     def make(self, sessions, argv, workspace="w9"):
         pane = {"pane_id": "w9:p1", "terminal_id": "t1", "workspace_id": workspace,
@@ -165,6 +205,21 @@ class TickTests(TickBase):
         self.omni.session_list = [session(project_id=None)]
         self.bridge.tick()
         self.assertEqual(self.herdr.calls[-1], ("move_tab", "w9:t1", "omnigent"))
+
+    def test_workspace_space_moves_once_and_caches_lookup(self):
+        self.make([session(project_id=None, workspace="/w/herdr")], ["omnigent", "attach", "s1"])
+        looked = []
+        bridge.workspace_space, real = (lambda p: looked.append(p) or os.path.basename(p)), bridge.workspace_space
+        self.addCleanup(setattr, bridge, "workspace_space", real)
+        for _ in range(3):
+            self.bridge.tick()
+        self.assertEqual([c for c in self.herdr.calls if c[0] == "move_tab"],
+                         [("move_tab", "w9:t1", "herdr")])
+        self.assertEqual(looked, ["/w/herdr"])
+        self.omni.session_list = [session(project_id=None, workspace="/w/other")]
+        self.bridge.tick()
+        self.bridge.tick()
+        self.assertEqual([c[2] for c in self.herdr.calls if c[0] == "move_tab"], ["herdr", "other"])
 
     def test_stale_claim_released_after_restart(self):
         self.make([session()], ["-fish"])

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Bridge omnigent sessions into herdr (status, project -> space).
+"""Bridge omnigent sessions into herdr (status, session -> space).
 
 Polls the local omnigent API and, for every herdr pane that is attached to an
 omnigent session, reports the session's state to herdr (`pane report-agent`,
 source `omnigent-bridge`, agent `omnigent`) and keeps the pane in the herdr
-space named after the session's omnigent project.
+space named after the session's omnigent project or workspace folder.
 
 Usage (run anywhere herdr's CLI can reach the server):
 
@@ -42,10 +42,14 @@ How it works
   and an already archived session is never archived again. A pane whose attach
   process exits on its own and closes the pane within one poll looks like a
   user close and archives the session.
-- Project -> space: the space label is the project name (/v1/projects), or
-  --default-space when the session has no project. The pane's whole tab moves
-  (`tab space`, keeping the tab and its other panes) when the pane is first
-  seen or its project changed, into the existing space (case-insensitive
+- Session -> space: the space label is the omnigent project name
+  (/v1/projects) when the session has a known project, else the folder of the
+  session's `workspace` path (the main repository's folder when the path is
+  inside a git worktree, so linked worktrees join their repo's space), else
+  --default-space when no workspace is known. The git lookup runs once per
+  path; a path git cannot read uses its own folder name. The pane's whole tab
+  moves (`tab space`, keeping the tab and its other panes) when the pane is
+  first seen or its label changed, into the existing space (case-insensitive
   label match) or a new space. --no-move disables moving.
 - Tab name: the tab takes the omnigent session title (`tab rename`, which is
   advisory in herdr) and follows later title changes. A tab that already has a
@@ -124,8 +128,27 @@ def attach_from_process_info(info):
     return None
 
 
-def target_space(session, project_names, default_space):
-    return project_names.get(session.get("project_id")) or default_space
+def workspace_space(path):
+    """Space label for a workspace path: the folder of the main git repository
+    (so linked worktrees share their repo's space), else the path's folder name."""
+    path = os.path.normpath(path)
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "--git-common-dir"],
+                             capture_output=True, text=True, timeout=5)
+        common = out.stdout.strip() if out.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        common = ""
+    if common and os.path.basename(os.path.normpath(os.path.join(path, common))) == ".git":
+        path = os.path.dirname(os.path.normpath(os.path.join(path, common)))
+    return os.path.basename(path)
+
+
+def target_space(session, project_names, default_space, workspace_label=workspace_space):
+    """Project name, else the session workspace's folder, else default_space."""
+    name = project_names.get(session.get("project_id"))
+    if not name and session.get("workspace"):
+        name = workspace_label(session["workspace"])
+    return name or default_space
 
 
 DEFAULT_TAB_LABEL = re.compile(r"\d+(:\d{2})?")  # position ("3") or creation time ("09:41")
@@ -253,6 +276,7 @@ class Bridge:
         self.skipped = {}  # terminal_id -> time before which it is not rechecked
         self.missing = {}  # terminal_id -> consecutive polls a tracked pane was absent
         self.project_names, self.projects_at = {}, None
+        self.workspace_labels = {}  # workspace path -> space label (git is run once per path)
         self.sessions_cache, self.sessions_at = [], None
         self.session_sockets = {}  # session id -> (fetched_at, [realpath sockets])
 
@@ -275,6 +299,11 @@ class Bridge:
             self.project_names = self.omnigent.projects()
         except Exception as err:
             self.log(f"projects: {err}")
+
+    def workspace_label(self, path):
+        if path not in self.workspace_labels:
+            self.workspace_labels[path] = workspace_space(path)
+        return self.workspace_labels[path]
 
     def sessions(self, force=False):
         now = self.clock()
@@ -379,7 +408,7 @@ class Bridge:
                                                    "session": None}, pane["pane_id"])
                     continue
                 entry = self.tracked[terminal_id] = {
-                    "session": session_id, "attach": attach, "project": object(), "state": None,
+                    "session": session_id, "attach": attach, "space": object(), "state": None,
                     "sent": 0, "pane": pane["pane_id"], "released": False,
                     "tab_label": None, "title_locked": False, "checked": now,
                     "live": False}
@@ -468,15 +497,16 @@ class Bridge:
         if session.get("optimistic"):
             return  # no project or title known yet
         tab_id = pane["tab_id"]
-        project = session.get("project_id")
-        if self.move and project != entry["project"]:
-            tab_id = self.move_tab(pane, session) or tab_id
-            entry["project"] = project
+        if self.move:
+            label = target_space(session, self.project_names, self.default_space,
+                                 self.workspace_label)
+            if label != entry["space"]:
+                tab_id = self.move_tab(pane, label) or tab_id
+                entry["space"] = label
         self.sync_title(entry, tab_id, session)
 
-    def move_tab(self, pane, session):
-        """Move the pane's whole tab into its project's space; return the tab id."""
-        label = target_space(session, self.project_names, self.default_space)
+    def move_tab(self, pane, label):
+        """Move the pane's whole tab into the space `label`; return the tab id."""
         try:
             new_id = self.herdr.move_tab(pane["tab_id"], label)
             if new_id and new_id != pane["tab_id"]:

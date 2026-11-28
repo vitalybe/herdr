@@ -75,12 +75,6 @@ class FakeOmnigent:
     def archive(self, session_id):
         self.archived = getattr(self, "archived", []) + [session_id]
 
-    def projects(self):
-        self.project_calls = getattr(self, "project_calls", 0) + 1
-        if getattr(self, "projects_fail", False):
-            raise RuntimeError("boom")
-        return {"p1": "Alpha"}
-
     def tmux_sockets(self, session_id):
         self.socket_calls = getattr(self, "socket_calls", 0) + 1
         return ["/tmp/sock-" + session_id]
@@ -88,7 +82,7 @@ class FakeOmnigent:
 
 def session(**fields):
     return {"id": "s1", "status": "idle", "pending_elicitations_count": 0,
-            "archived": False, "project_id": "p1", **fields}
+            "archived": False, **fields}
 
 
 class ParseTests(unittest.TestCase):
@@ -122,23 +116,17 @@ class ParseTests(unittest.TestCase):
 
 
 class SpaceTests(unittest.TestCase):
-    def test_project_name_wins_over_workspace(self):
-        label = bridge.target_space(session(workspace="/x/repo"), {"p1": "Alpha"}, "omnigent",
-                                    lambda p: self.fail("workspace consulted"))
-        self.assertEqual(label, "Alpha")
-
-    def test_workspace_folder_without_or_with_unknown_project(self):
-        for project_id in (None, "unknown"):
-            label = bridge.target_space(session(project_id=project_id, workspace="/x/repo"),
-                                        {"p1": "Alpha"}, "omnigent", lambda p: os.path.basename(p))
-            self.assertEqual(label, "repo")
+    def test_project_is_ignored_for_the_label(self):
+        label = bridge.target_space(session(project_id="p1", workspace="/x/repo"), "omnigent",
+                                    lambda p: os.path.basename(p))
+        self.assertEqual(label, "repo")
 
     def test_default_when_no_workspace(self):
-        s = session(project_id=None)
-        self.assertEqual(bridge.target_space(s, {}, "omnigent"), "omnigent")
-        self.assertEqual(bridge.target_space({**s, "workspace": ""}, {}, "omnigent"), "omnigent")
+        s = session(project_id="p1")
+        self.assertEqual(bridge.target_space(s, "omnigent"), "omnigent")
+        self.assertEqual(bridge.target_space({**s, "workspace": ""}, "omnigent"), "omnigent")
 
-    def test_workspace_space_plain_missing_and_linked_worktree(self):
+    def test_workspace_space_matches_ag(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = os.path.realpath(tmp)
             plain = os.path.join(tmp, "plain")
@@ -156,6 +144,7 @@ class SpaceTests(unittest.TestCase):
             self.assertEqual(bridge.workspace_space(repo), "mainrepo")
             self.assertEqual(bridge.workspace_space(os.path.join(repo, "sub")), "mainrepo")
             self.assertEqual(bridge.workspace_space(linked), "mainrepo")
+            self.assertEqual(bridge.workspace_space(os.path.join(linked, ".")), "mainrepo")
 
 
 class TickBase(unittest.TestCase):
@@ -206,18 +195,20 @@ class TickTests(TickBase):
         self.bridge.tick()
         self.assertEqual(self.kinds()[-1], "release")
 
-    def test_moves_whole_tab_once_and_on_project_change(self):
-        self.make([session()], ["omnigent", "attach", "s1"], workspace="w9")
+    def test_moves_whole_tab_once_and_on_label_change(self):
+        self.make([session(workspace="/w/alpha")], ["omnigent", "attach", "s1"], workspace="w9")
         self.bridge.tick()
-        self.assertEqual(self.herdr.calls[1], ("move_tab", "w9:t1", "Alpha"))
+        self.assertEqual(self.herdr.calls[1], ("move_tab", "w9:t1", "alpha"))
         self.bridge.tick()
         self.assertEqual(self.kinds().count("move_tab"), 1)
-        self.omni.session_list = [session(project_id=None)]
+        self.omni.session_list = [session()]
         self.bridge.tick()
         self.assertEqual(self.herdr.calls[-1], ("move_tab", "w9:t1", "omnigent"))
+        self.bridge.tick()
+        self.assertEqual(self.kinds().count("move_tab"), 2)
 
     def test_workspace_space_moves_once_and_caches_lookup(self):
-        self.make([session(project_id=None, workspace="/w/herdr")], ["omnigent", "attach", "s1"])
+        self.make([session(workspace="/w/herdr")], ["omnigent", "attach", "s1"])
         looked = []
         bridge.workspace_space, real = (lambda p: looked.append(p) or os.path.basename(p)), bridge.workspace_space
         self.addCleanup(setattr, bridge, "workspace_space", real)
@@ -226,7 +217,7 @@ class TickTests(TickBase):
         self.assertEqual([c for c in self.herdr.calls if c[0] == "move_tab"],
                          [("move_tab", "w9:t1", "herdr")])
         self.assertEqual(looked, ["/w/herdr"])
-        self.omni.session_list = [session(project_id=None, workspace="/w/other")]
+        self.omni.session_list = [session(workspace="/w/other")]
         self.bridge.tick()
         self.bridge.tick()
         self.assertEqual([c[2] for c in self.herdr.calls if c[0] == "move_tab"], ["herdr", "other"])
@@ -257,26 +248,13 @@ class TickTests(TickBase):
         self.assertNotIn("release", self.kinds())
 
     def test_reattach_to_other_session_remaps(self):
-        self.make([session(), session(id="s2", project_id=None)], ["omnigent", "attach", "s1"])
+        self.make([session(), session(id="s2")], ["omnigent", "attach", "s1"])
         self.bridge.tick()
         self.set_argv(["omnigent", "attach", "s2"])
         self.bridge.tick()
         self.assertEqual(self.bridge.tracked["t1"]["session"], "s2")
         self.assertIn("release", self.kinds())
         self.assertEqual(self.kinds().count("move_tab"), 2)
-
-    def test_projects_failure_and_ttl(self):
-        self.make([session(project_id="unknown")], ["omnigent", "attach", "s1"])
-        self.omni.projects_fail = True
-        self.bridge.tick()
-        self.now[0] = 5
-        self.bridge.tick()
-        self.assertEqual(self.omni.project_calls, 1)
-        self.assertIn("report", self.kinds())
-        self.now[0] = 40
-        self.bridge.tick()
-        self.assertEqual(self.omni.project_calls, 2)
-
 
     def test_claim_precedes_move_and_new_attach_is_seen_within_a_recheck(self):
         self.make([session(status="running")], ["-fish"])
@@ -311,7 +289,7 @@ class TickTests(TickBase):
         self.omni.session_fail = True
         self.bridge.tick()
         self.assertEqual(self.herdr.calls[0][:3], ("report", "w9:p1", "idle"))
-        self.assertEqual(self.kinds(), ["report"])  # no move without project knowledge
+        self.assertEqual(self.kinds(), ["report"])  # no move without session knowledge
         self.omni.session_fail = False
         self.omni.session_list = [session(status="running")]
         self.bridge.tick()
@@ -500,19 +478,19 @@ class OpenTests(TickBase):
         self.run_ticks(2, 10)
         self.assertEqual(self.opens(), [])
 
-    def test_open_without_project_goes_to_the_workspace_folder_space(self):
-        self.make([session(status="running", project_id=None, workspace="/w/herdr")])
+    def test_open_goes_to_the_workspace_folder_space(self):
+        self.make([session(status="running", workspace="/w/herdr")])
         self.herdr.workspaces = {"herdr": "w4"}
         self.run_ticks(0, 3)
         self.assertIn(("open", "s1", "w4", None), self.herdr.calls)
 
-    def test_open_goes_to_the_project_space_and_forwards_server(self):
-        self.make([session(status="running")])
+    def test_open_goes_to_the_existing_space_and_forwards_server(self):
+        self.make([session(status="running", workspace="/w/alpha")])
         self.herdr.workspaces = {"alpha": "w3"}
         self.bridge.attach_server = "http://other:1"
         self.run_ticks(0, 3)
         self.assertIn(("open", "s1", "w3", "http://other:1"), self.herdr.calls)
-        self.make([session(status="running", project_id=None)])  # unknown space: created by the move
+        self.make([session(status="running", workspace="/w/new")])  # unknown space: created by the move
         self.run_ticks(0, 3)
         self.assertIn(("open", "s1", None, None), self.herdr.calls)
 

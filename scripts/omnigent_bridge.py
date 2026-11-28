@@ -9,7 +9,7 @@ space named after the session's omnigent project or workspace folder.
 Usage (run anywhere herdr's CLI can reach the server):
 
     python3 scripts/omnigent_bridge.py [--api URL] [--interval SECS]
-        [--default-space NAME] [--no-move] [--herdr PATH] [--once]
+        [--default-space NAME] [--no-move] [--no-open] [--herdr PATH] [--once]
         [--recheck SECS] [--sessions-ttl SECS]
 
 Env: OMNIGENT_API (default http://127.0.0.1:6767), OMNIGENT_BRIDGE_DEFAULT_SPACE
@@ -30,8 +30,21 @@ How it works
 - State: pending_elicitations_count > 0 -> blocked, running -> working,
   idle -> idle. Reports only on change plus a 30s heartbeat.
 - The bridge releases its claim when the session ends or is archived, or when
-  the attach process leaves the pane. It never creates panes (sessions
-  started elsewhere simply have no pane).
+  the attach process leaves the pane.
+- Surfacing sessions started elsewhere. A session no herdr pane is attached to
+  gets a new background tab (`tab create --no-focus`, in the session's existing
+  space when there is one) running `omnigent attach <id>`, which the flow above
+  then claims, moves and names. Only live top-level sessions qualify: not
+  archived, no parent session, not failed, and either running/waiting/blocked
+  or with an online runner (an idle session whose runner is offline is dormant
+  and attach would fail). A session must stay unattached for OPEN_GRACE_SECS
+  first (so a pane about to run attach, or a restored pane list, never gets a
+  duplicate), at most OPEN_PER_TICK open per poll, and nothing opens while a
+  pane scan failed or the pane/session list is unavailable. Each session is
+  opened at most once per bridge run, and never again once any pane has been
+  attached to it, so a closed pane (which archives the session) or a detached
+  attach is not reopened; a session still live when the bridge restarts and
+  without a pane is opened again. --no-open disables this.
 - Lifecycle sync. Closing a tracked pane (or its tab) in herdr archives the
   session in omnigent (PATCH /v1/sessions/<id> {"archived": true}); archiving
   a session that was live while tracked closes its pane (and the tab, when it
@@ -80,6 +93,10 @@ CLOSE_CONFIRM_TICKS = 2  # consecutive polls a tracked pane must be missing
 MAX_WORKERS = 8
 NEGATIVE_SOCKET_TTL_SECS = 10
 NEW_SESSION_SECS = 30
+OPEN_GRACE_SECS = 3  # a session must stay unattached this long before a tab opens for it
+OPEN_PER_TICK = 3
+LIVE_TTL_SECS = 10  # how long an idle session's runner_online answer is reused
+DEFAULT_API = "http://127.0.0.1:6767"
 UNRESOLVED_RECHECK_SECS = 5
 SIGNATURE_FIELDS = ("terminal_title", "title", "foreground_cwd", "agent", "revision")
 
@@ -211,6 +228,22 @@ class Herdr:
         result = self.call("tab", "space", label, "--tab", tab_id)
         return result.get("tab", {}).get("tab_id")
 
+    def workspace_id(self, label):
+        """Id of the space labelled `label` (case-insensitive), or None."""
+        for ws in self.call("workspace", "list")["workspaces"]:
+            if (ws.get("label") or "").lower() == label.lower():
+                return ws["workspace_id"]
+        return None
+
+    def open_attach(self, session_id, workspace_id=None, server=None):
+        """Open a background tab running `omnigent attach <id>`."""
+        args = ["tab", "create", "--no-focus"]
+        if workspace_id:
+            args += ["--workspace", workspace_id]
+        pane_id = self.call(*args)["root_pane"]["pane_id"]
+        cmd = ["omnigent", "attach", session_id] + (["--server", server] if server else [])
+        self.call("pane", "run", pane_id, *cmd)
+
     def tab_label(self, tab_id):
         return self.call("tab", "get", tab_id)["tab"]["label"]
 
@@ -264,15 +297,20 @@ class Omnigent:
 class Bridge:
     def __init__(self, herdr, omnigent, default_space="omnigent", move=True,
                  recheck_secs=1.5, clock=time.monotonic, seq=None, sessions_ttl_secs=2.0,
-                 tracked_recheck_secs=2.0):
+                 tracked_recheck_secs=2.0, open_new=True, attach_server=None):
         self.herdr, self.omnigent = herdr, omnigent
+        self.open_new, self.attach_server = open_new, attach_server
+        self.shown = set()  # session ids opened by us or ever attached by a pane this run
+        self.unattached_since = {}  # session id -> first time seen as an unattached candidate
+        self.live_cache = {}  # session id -> (checked_at, runner online)
+        self.sessions_ok = False  # the last session list fetch succeeded
         self.default_space, self.move = default_space, move
         self.recheck_secs, self.clock = recheck_secs, clock
         self.sessions_ttl_secs = sessions_ttl_secs
         self.tracked_recheck_secs = tracked_recheck_secs
         self.pane_sigs = {}  # terminal_id -> what `pane list` showed at the last check
         self.seq = seq or Seq()
-        self.tracked = {}  # terminal_id -> dict(session, project, state, sent, pane, ...)
+        self.tracked = {}  # terminal_id -> dict(session, space, state, sent, pane, ...)
         self.skipped = {}  # terminal_id -> time before which it is not rechecked
         self.missing = {}  # terminal_id -> consecutive polls a tracked pane was absent
         self.project_names, self.projects_at = {}, None
@@ -311,7 +349,9 @@ class Bridge:
             self.sessions_at = now  # a failing API is retried after the TTL too
             try:
                 self.sessions_cache = self.omnigent.sessions()
+                self.sessions_ok = True
             except Exception as err:
+                self.sessions_ok = False
                 self.log(f"sessions: {err}")
         return self.sessions_cache
 
@@ -379,6 +419,7 @@ class Bridge:
                 due.append(pane)
             self.pane_sigs[terminal_id] = sig
         attaches = dict(self.pmap(self.scan, due))
+        scan_failed = False in attaches.values()
 
         for terminal_id, pane in panes.items():
             entry = self.tracked.get(terminal_id)
@@ -413,6 +454,7 @@ class Bridge:
                     "tab_label": None, "title_locked": False, "checked": now,
                     "live": False}
                 self.skipped.pop(terminal_id, None)
+                self.shown.add(session_id)
             elif attach is None:
                 self.release(terminal_id, entry, pane["pane_id"])
                 del self.tracked[terminal_id]
@@ -431,6 +473,61 @@ class Bridge:
                     # what argv told us, refine when the API is back
                     session = {"id": entry["session"], "optimistic": True}
             self.sync(terminal_id, entry, pane, session, now)
+
+        if self.open_new and panes and self.sessions_ok and not scan_failed:
+            self.open_unattached(now)
+
+    def is_live(self, session, now):
+        """Whether `omnigent attach` could join the session. The list does not
+        carry runner_online, so an idle session costs one GET, reused briefly."""
+        if session.get("status") in ("running", "waiting") or session.get("pending_elicitations_count", 0) > 0:
+            return True
+        checked = self.live_cache.get(session["id"])
+        if checked is None or now - checked[0] >= LIVE_TTL_SECS:
+            try:
+                detail = self.omnigent.session(session["id"]) or {}
+            except Exception as err:
+                self.log(f"session {session['id']}: {err}")
+                return False
+            checked = self.live_cache[session["id"]] = (now, bool(detail.get("runner_online")))
+        return checked[1]
+
+    def open_unattached(self, now):
+        """Open a background tab for each live top-level session no pane shows."""
+        attached = {e["session"] for e in self.tracked.values()}
+        candidates = {}
+        for s in self.sessions_cache:
+            if (s["id"] in self.shown or s["id"] in attached or session_ended(s)
+                    or s.get("parent_session_id") or s.get("status") == "failed"):
+                continue
+            candidates[s["id"]] = s
+        for sid in [i for i in self.unattached_since if i not in candidates]:
+            del self.unattached_since[sid]
+        opened = 0
+        for sid, s in candidates.items():
+            since = self.unattached_since.setdefault(sid, now)
+            if now - since < OPEN_GRACE_SECS or opened >= OPEN_PER_TICK:
+                continue
+            if self.is_live(s, now):
+                opened += 1
+                self.open_session(s)
+
+    def open_session(self, session):
+        sid = session["id"]
+        self.shown.add(sid)  # a failed open is not retried either: no tab spam
+        workspace = None
+        if self.move:
+            try:
+                workspace = self.herdr.workspace_id(
+                    target_space(session, self.project_names, self.default_space,
+                                 self.workspace_label))
+            except Exception as err:
+                self.log(f"workspaces: {err}")
+        try:
+            self.herdr.open_attach(sid, workspace, self.attach_server)
+            self.log(f"opened a tab for session {sid}")
+        except Exception as err:
+            self.log(f"open {sid}: {err}")
 
     def reap_closed(self, panes):
         """Archive the session of each tracked pane the user closed in herdr."""
@@ -535,7 +632,7 @@ class Bridge:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--api", default=os.environ.get("OMNIGENT_API", "http://127.0.0.1:6767"))
+    parser.add_argument("--api", default=os.environ.get("OMNIGENT_API", DEFAULT_API))
     parser.add_argument("--interval", type=float, default=0.5)
     parser.add_argument("--recheck", type=float, default=1.5,
                         help="fallback seconds between process-info checks of unchanged unmapped panes")
@@ -544,11 +641,15 @@ def main(argv=None):
     parser.add_argument("--default-space",
                         default=os.environ.get("OMNIGENT_BRIDGE_DEFAULT_SPACE", "omnigent"))
     parser.add_argument("--no-move", action="store_true")
+    parser.add_argument("--no-open", action="store_true",
+                        help="do not open tabs for omnigent sessions without a pane")
     parser.add_argument("--herdr", default="herdr")
     parser.add_argument("--once", action="store_true", help="run a single poll and exit")
     args = parser.parse_args(argv)
     bridge = Bridge(Herdr(args.herdr), Omnigent(args.api), args.default_space,
-                    not args.no_move, args.recheck, sessions_ttl_secs=args.sessions_ttl)
+                    not args.no_move, args.recheck, sessions_ttl_secs=args.sessions_ttl,
+                    open_new=not args.no_open,
+                    attach_server=None if args.api.rstrip("/") == DEFAULT_API else args.api)
     while True:
         try:
             bridge.tick()

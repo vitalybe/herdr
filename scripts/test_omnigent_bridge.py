@@ -39,6 +39,16 @@ class FakeHerdr:
         self.calls.append(("move_tab", tab_id, label))
         return self.moved_tab_id or tab_id
 
+    def workspace_id(self, label):
+        if getattr(self, "workspaces_fail", False):
+            raise RuntimeError("boom")
+        return getattr(self, "workspaces", {}).get(label.lower())
+
+    def open_attach(self, session_id, workspace_id=None, server=None):
+        self.calls.append(("open", session_id, workspace_id, server))
+        if getattr(self, "open_fails", False):
+            raise RuntimeError("boom")
+
     def tab_label(self, tab_id):
         return self.tab_labels.get(tab_id, "1")
 
@@ -458,6 +468,176 @@ class LifecycleTests(TickBase):
         self.omni.session_list = []
         self.bridge.tick()
         self.assertNotIn("close", self.kinds())
+
+
+class OpenTests(TickBase):
+    """Sessions without a pane get an `omnigent attach` tab."""
+
+    def make(self, sessions, argv=("-fish",), **kwargs):
+        super().make(sessions, list(argv))
+        self.bridge.open_new = kwargs.get("open_new", True)
+
+    def opens(self):
+        return [c[1] for c in self.herdr.calls if c[0] == "open"]
+
+    def run_ticks(self, *times):
+        for t in times:
+            self.now[0] = t
+            self.bridge.tick()
+
+    def test_opens_once_after_the_grace_period(self):
+        self.make([session(status="running")])
+        self.run_ticks(0, 1, 2.9)
+        self.assertEqual(self.opens(), [])
+        self.run_ticks(3, 4, 40)
+        self.assertEqual(self.opens(), ["s1"])
+        self.assertEqual(self.herdr.calls[-1][:2], ("open", "s1"))  # not focused/moved by us
+
+    def test_attach_within_the_grace_period_prevents_open(self):
+        self.make([session(status="running")])
+        self.run_ticks(0, 1)
+        self.set_argv(["omnigent", "attach", "s1"])
+        self.run_ticks(2, 10)
+        self.assertEqual(self.opens(), [])
+
+    def test_open_without_project_goes_to_the_workspace_folder_space(self):
+        self.make([session(status="running", project_id=None, workspace="/w/herdr")])
+        self.herdr.workspaces = {"herdr": "w4"}
+        self.run_ticks(0, 3)
+        self.assertIn(("open", "s1", "w4", None), self.herdr.calls)
+
+    def test_open_goes_to_the_project_space_and_forwards_server(self):
+        self.make([session(status="running")])
+        self.herdr.workspaces = {"alpha": "w3"}
+        self.bridge.attach_server = "http://other:1"
+        self.run_ticks(0, 3)
+        self.assertIn(("open", "s1", "w3", "http://other:1"), self.herdr.calls)
+        self.make([session(status="running", project_id=None)])  # unknown space: created by the move
+        self.run_ticks(0, 3)
+        self.assertIn(("open", "s1", None, None), self.herdr.calls)
+
+    def test_skips_archived_child_failed_and_dormant_sessions(self):
+        self.make([session(id="a", status="running", archived=True),
+                   session(id="c", status="running", parent_session_id="p"),
+                   session(id="f", status="failed", runner_online=True),
+                   session(id="d")])  # idle, runner offline
+        self.omni.session = lambda sid: {"runner_online": False}
+        self.run_ticks(0, 3, 30)
+        self.assertEqual(self.opens(), [])
+
+    def test_idle_session_with_online_runner_opens_and_check_is_cached(self):
+        self.make([session(id="i")])
+        gets = []
+        self.omni.session = lambda sid: gets.append(sid) or {"runner_online": False}
+        self.run_ticks(0, 3, 4, 5)
+        self.assertEqual(len(gets), 1)  # reused within the TTL
+        self.run_ticks(14)
+        self.assertEqual(len(gets), 2)
+        self.omni.session = lambda sid: {"runner_online": True}
+        self.run_ticks(25)
+        self.assertEqual(self.opens(), ["i"])
+
+    def test_blocked_session_counts_as_live(self):
+        self.make([session(pending_elicitations_count=1)])
+        self.run_ticks(0, 3)
+        self.assertEqual(self.opens(), ["s1"])
+
+    def test_attached_sessions_are_skipped(self):
+        self.make([session(status="running")], ["omnigent", "attach", "s1"])
+        self.run_ticks(0, 3, 30)
+        self.assertEqual(self.opens(), [])
+        self.make([session(status="running")], ["tmux", "-S", "/tmp/sock-s1", "attach"])
+        self.run_ticks(0, 3, 30)
+        self.assertEqual(self.opens(), [])
+
+    def test_detached_session_is_not_reopened(self):
+        self.make([session(status="running")], ["omnigent", "attach", "s1"])
+        self.run_ticks(0, 1)
+        self.set_argv(["-fish"])  # user quit attach, the pane stays
+        self.run_ticks(2, 10, 60)
+        self.assertEqual(self.opens(), [])
+
+    def test_user_close_does_not_reopen_even_if_archive_fails(self):
+        self.make([session(status="running")])
+        self.run_ticks(0, 3)
+        self.assertEqual(self.opens(), ["s1"])
+        self.herdr.pane_list = [{"pane_id": "w9:p1", "terminal_id": "t1", "workspace_id": "w9",
+                                 "tab_id": "w9:t1"}]
+        self.set_argv(["omnigent", "attach", "s1"])
+        self.run_ticks(4)
+        self.assertIn("t1", self.bridge.tracked)
+        self.herdr.pane_list = [{"pane_id": "w9:p2", "terminal_id": "t2", "workspace_id": "w9",
+                                 "tab_id": "w9:t2"}]
+        self.herdr.argv["w9:p2"] = ["-fish"]
+        self.omni.archive = lambda sid: (_ for _ in ()).throw(RuntimeError("boom"))
+        self.run_ticks(5, 6, 7, 60)
+        self.assertEqual(self.opens(), ["s1"])
+        self.assertNotIn("t1", self.bridge.tracked)
+
+    def test_archived_after_close_is_not_opened(self):
+        self.make([session(status="running")])
+        self.run_ticks(0)
+        self.omni.session_list = [session(status="running", archived=True)]
+        self.run_ticks(3, 30)
+        self.assertEqual(self.opens(), [])
+
+    def test_open_failure_is_not_retried(self):
+        self.make([session(status="running")])
+        self.herdr.open_fails = True
+        self.run_ticks(0, 3, 4, 5)
+        self.assertEqual(self.opens(), ["s1"])
+
+    def test_workspace_lookup_failure_still_opens(self):
+        self.make([session(status="running")])
+        self.herdr.workspaces_fail = True
+        self.run_ticks(0, 3)
+        self.assertEqual(self.opens(), ["s1"])
+
+    def test_session_api_errors_do_not_open(self):
+        self.make([session(status="running")])
+        self.run_ticks(0)
+        self.omni.session_fail = True  # list fails, cache is stale
+        self.run_ticks(3, 4, 5)
+        self.assertEqual(self.opens(), [])
+        self.omni.session_fail = False
+        self.run_ticks(6)
+        self.assertEqual(self.opens(), ["s1"])
+
+    def test_failed_detail_lookup_of_idle_session_is_retried(self):
+        self.make([session()])
+        def boom(sid):
+            raise RuntimeError("api down")
+        self.omni.session = boom
+        self.run_ticks(0, 3)
+        self.assertEqual(self.opens(), [])
+        self.omni.session = lambda sid: {"runner_online": True}
+        self.run_ticks(4)
+        self.assertEqual(self.opens(), ["s1"])
+
+    def test_failed_pane_scan_or_empty_pane_list_blocks_opening(self):
+        self.make([session(status="running")])
+        real = self.herdr.process_info
+        def boom(pane_id):
+            raise RuntimeError("no process info")
+        self.herdr.process_info = boom
+        self.run_ticks(0, 3, 4)
+        self.assertEqual(self.opens(), [])
+        self.herdr.process_info = real
+        self.herdr.pane_list = []
+        self.run_ticks(5, 6)
+        self.assertEqual(self.opens(), [])
+
+    def test_at_most_three_per_poll(self):
+        self.make([session(id=f"s{i}", status="running") for i in range(5)])
+        self.run_ticks(0, 3)
+        self.assertEqual(len(self.opens()), 3)
+        self.run_ticks(4)
+        self.assertEqual(sorted(self.opens()), [f"s{i}" for i in range(5)])
+
+    def test_no_open_flag(self):
+        self.make([session(status="running")], open_new=False)
+        self.run_ticks(0, 3, 30)
+        self.assertEqual(self.opens(), [])
 
 
 class PagingTests(unittest.TestCase):

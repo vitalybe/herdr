@@ -1,9 +1,10 @@
 //! Supervises the omnigent bridge sidecar (`scripts/omnigent_bridge.py`) as a
 //! child of the server: started with it, restarted with backoff when it exits,
-//! and killed when the server drops it.
+//! and killed when the server drops it. Its stdout and stderr are forwarded
+//! line by line into the server log.
 
-use std::io;
-use std::process::{Child, Command};
+use std::io::{self, BufRead, BufReader, Read};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -49,7 +50,14 @@ impl OmnigentBridge {
                 let started = Instant::now();
                 match spawn_child() {
                     Ok(mut child) => {
-                        info!(pid = child.id(), "omnigent bridge started");
+                        let pid = child.id();
+                        info!(pid, "omnigent bridge started");
+                        if let Some(out) = child.stdout.take() {
+                            forward_in_thread(out, pid);
+                        }
+                        if let Some(err) = child.stderr.take() {
+                            forward_in_thread(err, pid);
+                        }
                         loop {
                             match stopped.recv_timeout(POLL_INTERVAL) {
                                 Err(RecvTimeoutError::Timeout) => {}
@@ -92,6 +100,26 @@ impl Drop for OmnigentBridge {
     }
 }
 
+/// Drains `reader` until it closes, passing each line (lossy UTF-8, without the
+/// line ending) to `sink`.
+fn forward_lines(reader: impl Read, mut sink: impl FnMut(&str)) {
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => sink(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n'])),
+        }
+    }
+}
+
+/// Always drains the pipe so the child never blocks on a full one; the thread
+/// ends when the child (and any process inheriting the pipe) closes it.
+fn forward_in_thread(reader: impl Read + Send + 'static, pid: u32) {
+    std::thread::spawn(move || forward_lines(reader, |line| info!(pid, "omnigent bridge: {line}")));
+}
+
 fn bridge_command(config: &OmnigentBridgeConfig) -> Command {
     let mut command = Command::new("python3");
     if config.script.is_empty() {
@@ -106,6 +134,7 @@ fn bridge_command(config: &OmnigentBridgeConfig) -> Command {
         command.arg("--default-space").arg(&config.default_space);
     }
     command.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
 
@@ -141,6 +170,21 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(args[0], "/x/bridge.py");
+    }
+
+    #[test]
+    fn forwards_child_output_lines() {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo hi >&2; printf 'a\\r\\n\\377b'"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = Vec::new();
+        forward_lines(child.stderr.take().unwrap(), |l| lines.push(l.to_string()));
+        forward_lines(child.stdout.take().unwrap(), |l| lines.push(l.to_string()));
+        child.wait().unwrap();
+        assert_eq!(lines, ["hi", "a", "\u{fffd}b"]);
     }
 
     #[test]

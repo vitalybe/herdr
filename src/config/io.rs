@@ -8,6 +8,7 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "advanced",
     "experimental",
     "keys",
+    "omnigent_bridge",
     "onboarding",
     "remote",
     "server",
@@ -1073,6 +1074,13 @@ delivery = "system"
 
         std::env::remove_var(CONFIG_PATH_ENV_VAR);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn omnigent_bridge_section_is_known() {
+        let (keys, diagnostics) =
+            unknown_top_level_sections_from_str("[omnigent_bridge]\nenabled = true\n");
+        assert!(keys.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

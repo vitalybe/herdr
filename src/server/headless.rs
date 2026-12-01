@@ -340,8 +340,6 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
-    /// Supervised omnigent bridge child; dropping it stops the child.
-    omnigent_bridge: Option<crate::server::omnigent_bridge::OmnigentBridge>,
 }
 
 fn apply_terminal_attach_scroll(
@@ -537,7 +535,6 @@ impl HeadlessServer {
             should_quit,
             server_event_rx,
             server_event_tx,
-            omnigent_bridge: None,
         })
     }
 
@@ -1478,7 +1475,6 @@ impl HeadlessServer {
 
     fn finish_live_handoff_shutdown(&mut self) {
         self.shutting_down = true;
-        self.omnigent_bridge = None; // the new server starts its own
         self.app.state.should_quit = true;
         self.app.no_session = true;
         info!("live handoff completed; old server exiting");
@@ -4878,9 +4874,6 @@ impl HeadlessServer {
         }
         info!("server shutdown initiated");
         self.shutting_down = true;
-        // Kill the omnigent bridge before panes go away so it cannot mistake
-        // the teardown for the user closing them.
-        self.omnigent_bridge = None;
 
         // Clear client-local host graphics, then send ServerShutdown to all connected clients.
         self.send_all_clients_graphics_cleanup();
@@ -5175,9 +5168,6 @@ pub fn run_server() -> io::Result<()> {
         );
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();
-        server.omnigent_bridge = crate::server::omnigent_bridge::OmnigentBridge::start(
-            &loaded_config.config.omnigent_bridge,
-        );
 
         server.run().await
     });
@@ -5290,9 +5280,6 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();
-        server.omnigent_bridge = crate::server::omnigent_bridge::OmnigentBridge::start(
-            &loaded_config.config.omnigent_bridge,
-        );
         server.run().await
     });
 
@@ -5463,7 +5450,6 @@ mod tests {
             should_quit,
             server_event_rx,
             server_event_tx,
-            omnigent_bridge: None,
         }
     }
 
